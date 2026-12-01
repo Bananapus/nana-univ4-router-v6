@@ -301,8 +301,13 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle, IERC165 {
         view
         returns (uint256 expectedOutput)
     {
-        // A missing terminal returns no data, which would revert while decoding outside the `catch` below.
-        if (address(terminal).code.length == 0) return 0;
+        // A missing terminal or a non-cash-out terminal (such as JBRouterTerminalRegistry) cannot preview a cash-out.
+        if (
+            address(terminal).code.length == 0
+                || !IERC165(address(terminal)).supportsInterface(type(IJBCashOutTerminal).interfaceId)
+        ) {
+            return 0;
+        }
 
         // Normalize output token to Juicebox's native token representation
         outputToken = _normalizeToken(outputToken);
@@ -310,13 +315,13 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle, IERC165 {
         // Use the terminal's cash-out preview, which simulates any configured cash-out data hook.
         try IJBCashOutTerminal(address(terminal))
             .previewCashOutFrom({
-                holder: address(this),
-                projectId: projectId,
-                cashOutCount: tokenAmountIn,
-                tokenToReclaim: outputToken,
-                beneficiary: payable(address(this)),
-                metadata: _cashOutMetadataOf(projectId)
-            }) returns (
+            holder: address(this),
+            projectId: projectId,
+            cashOutCount: tokenAmountIn,
+            tokenToReclaim: outputToken,
+            beneficiary: payable(address(this)),
+            metadata: _cashOutMetadataOf(projectId)
+        }) returns (
             JBRuleset memory,
             uint256 grossReclaim,
             uint256 cashOutTaxRate,
@@ -383,7 +388,8 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle, IERC165 {
         if (controller.code.length == 0) return 0;
 
         // This reference estimate uses static ruleset weight. Live routing uses previewPayFor instead.
-        (JBRuleset memory ruleset, JBRulesetMetadata memory metadata) = IJBController(controller).currentRulesetOf(projectId);
+        (JBRuleset memory ruleset, JBRulesetMetadata memory metadata) =
+            IJBController(controller).currentRulesetOf(projectId);
         uint256 tokensPerBaseCurrency = ruleset.weight;
         uint256 baseCurrency = metadata.baseCurrency;
         uint16 reservedPercent = JBRulesetMetadataResolver.reservedPercent(ruleset);
@@ -1638,14 +1644,14 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle, IERC165 {
             // forge-lint: disable-next-item(unused-return)
             IJBMultiTerminal(address(terminal))
                 .cashOutTokensOf({
-                    holder: address(this), // holder (hook owns the JB tokens)
-                    projectId: projectId,
-                    cashOutCount: amountIn, // Amount of JB tokens to cash out
-                    tokenToReclaim: normalizedTokenOut, // Native ETH → JB_NATIVE_TOKEN
-                    minTokensReclaimed: amountOutMin, // Minimum tokens required (enforced by JB terminal)
-                    beneficiary: payable(address(this)), // beneficiary (hook)
-                    metadata: _cashOutMetadataOf(projectId)
-                });
+                holder: address(this), // holder (hook owns the JB tokens)
+                projectId: projectId,
+                cashOutCount: amountIn, // Amount of JB tokens to cash out
+                tokenToReclaim: normalizedTokenOut, // Native ETH → JB_NATIVE_TOKEN
+                minTokensReclaimed: amountOutMin, // Minimum tokens required (enforced by JB terminal)
+                beneficiary: payable(address(this)), // beneficiary (hook)
+                metadata: _cashOutMetadataOf(projectId)
+            });
 
             // The cash-out mints its fees' tokens to this hook: core's to project 1, and a revnet's to its fee revnet
             // (named by the data hook's `FEE_REVNET_ID()`). The seller's output is already net of the fees, and the
