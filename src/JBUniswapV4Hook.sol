@@ -23,6 +23,7 @@ import {JBRuleset} from "@bananapus/core-v6/src/structs/JBRuleset.sol";
 import {JBRulesetMetadata} from "@bananapus/core-v6/src/structs/JBRulesetMetadata.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {CurrencySettler} from "@openzeppelin/uniswap-hooks/src/utils/CurrencySettler.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
@@ -60,7 +61,7 @@ import {Oracle} from "./libraries/Oracle.sol";
 /// When the buyback hook attempts a swap, it flows through this hook's `_beforeSwap` routing logic. Its swaps carry a
 /// price limit at the issuance price, so they stay plain V4 swaps here, and buyback-hook metadata is ignored because it
 /// can send users through the same pool indirectly.
-contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
+contract JBUniswapV4Hook is BaseHook, IGeomeanOracle, IERC165 {
     using Oracle for Oracle.Observation[65_535];
     using PoolIdLibrary for PoolKey;
     using ProtocolFeeLibrary for uint16;
@@ -351,10 +352,11 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
             // Positive-tax standard reclaim path: core terminals charge the standard protocol fee on the full reclaim
             // amount for non-feeless beneficiaries. Use the conservative fee-discounted quote for route comparison.
             return grossReclaim - JBFees.standardFeeAmountFrom(grossReclaim);
-        } catch {
-            // Conservative degrade rule: if the live preview surface is unavailable, do not resurrect the older
-            // static reclaim estimate. Cash-out data hooks and terminal-specific logic can make that estimate stale,
-            // so the router treats the JB sell path as ineligible and leaves execution to V4 instead.
+        } catch (bytes memory reason) {
+            // Propagate empty reverts (out-of-gas) so callers cannot gas-starve cash-out previews onto V4.
+            if (reason.length == 0) revert();
+            // Conservative degrade rule: if the live preview reverts with a typed terminal error (e.g. paused or zero
+            // reclaim), treat the JB sell path as ineligible and leave execution to V4 instead.
             return 0;
         }
     }
@@ -377,36 +379,22 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
         view
         returns (uint256 expectedTokens)
     {
-        // Get the project's weight (tokens per ETH) and reserved rate
-        uint256 tokensPerBaseCurrency;
-        // Get the currency Id for the `weight`.
-        uint256 baseCurrency;
-        uint16 reservedPercent;
+        address controller = address(DIRECTORY.controllerOf(projectId));
+        if (controller.code.length == 0) return 0;
+
         // This reference estimate uses static ruleset weight. Live routing uses previewPayFor instead.
-        try IJBController(address(DIRECTORY.controllerOf(projectId))).currentRulesetOf(projectId) returns (
-            JBRuleset memory ruleset, JBRulesetMetadata memory metadata
-        ) {
-            tokensPerBaseCurrency = ruleset.weight;
-            baseCurrency = metadata.baseCurrency;
-            // Get reserved percent from ruleset metadata
-            reservedPercent = JBRulesetMetadataResolver.reservedPercent(ruleset);
-        } catch {
-            return 0;
-        }
+        (JBRuleset memory ruleset, JBRulesetMetadata memory metadata) = IJBController(controller).currentRulesetOf(projectId);
+        uint256 tokensPerBaseCurrency = ruleset.weight;
+        uint256 baseCurrency = metadata.baseCurrency;
+        uint16 reservedPercent = JBRulesetMetadataResolver.reservedPercent(ruleset);
 
         // The payment's currency and decimals from the accounting context of the project's primary terminal for the
         // token, which the terminal store prices the payment with.
         paymentToken = _normalizeToken(paymentToken);
         IJBTerminal terminal = _getPrimaryTerminal({projectId: projectId, token: paymentToken});
         if (address(terminal).code.length == 0) return 0;
-        JBAccountingContext memory context;
-        try terminal.accountingContextForTokenOf({projectId: projectId, token: paymentToken}) returns (
-            JBAccountingContext memory accountingContext
-        ) {
-            context = accountingContext;
-        } catch {
-            return 0;
-        }
+        JBAccountingContext memory context =
+            terminal.accountingContextForTokenOf({projectId: projectId, token: paymentToken});
         // `10 ** decimals` only fits in uint256 up through 77 decimals. Larger values are treated as
         // unsupported metadata so the caller can degrade to a 0 quote instead of reverting.
         if (context.decimals > 77) return 0;
@@ -417,18 +405,12 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
         if (context.currency == baseCurrency) {
             weightRatio = 10 ** context.decimals;
         } else {
-            try PRICES.pricePerUnitOf({
+            weightRatio = PRICES.pricePerUnitOf({
                 projectId: projectId,
                 pricingCurrency: context.currency,
                 unitCurrency: baseCurrency,
                 decimals: context.decimals
-            }) returns (
-                uint256 price
-            ) {
-                weightRatio = price;
-            } catch {
-                return 0;
-            }
+            });
             if (weightRatio == 0) return 0;
         }
 
@@ -553,6 +535,14 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
             liquidity: liquidity,
             cardinality: cardinality
         });
+    }
+
+    /// @notice Indicates if this contract adheres to the specified interface.
+    /// @dev Advertises `IGeomeanOracle` so routers can verify oracle support via ERC-165 and fail closed on reverts.
+    /// @param interfaceId The interface ID to check.
+    /// @return Whether the interface is supported.
+    function supportsInterface(bytes4 interfaceId) public view virtual override returns (bool) {
+        return interfaceId == type(IGeomeanOracle).interfaceId || interfaceId == type(IERC165).interfaceId;
     }
 
     //*********************************************************************//
@@ -887,35 +877,21 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
 
         // Ask the selected terminal for the accounting context of the exact reclaimed token. `currentSurplusOf`
         // needs this context so the returned surplus is denominated in the same units as `settlementDemand`.
-        try terminal.accountingContextForTokenOf({projectId: projectId, token: outputToken}) returns (
-            JBAccountingContext memory context
-        ) {
-            // If the terminal does not report a context for the exact output token, its surplus result cannot prove
-            // that this token's local balance can settle the cash-out.
-            if (context.token != outputToken) return false;
+        JBAccountingContext memory context =
+            terminal.accountingContextForTokenOf({projectId: projectId, token: outputToken});
+        if (context.token != outputToken) return false;
 
-            // `currentSurplusOf` accepts a token list. Query only `outputToken` so the result is this terminal's
-            // local surplus for the reclaimed token, not a broader project-level or multi-token value.
-            address[] memory tokens = new address[](1);
-            tokens[0] = outputToken;
+        // `currentSurplusOf` accepts a token list. Query only `outputToken` so the result is this terminal's
+        // local surplus for the reclaimed token, not a broader project-level or multi-token value.
+        address[] memory tokens = new address[](1);
+        tokens[0] = outputToken;
 
-            // Read the selected terminal's local surplus using the token's own accounting context. If this call
-            // reverts, the hook cannot prove local settlement and should leave the JB sell route ineligible.
-            try terminal.currentSurplusOf({
-                projectId: projectId, tokens: tokens, decimals: context.decimals, currency: context.currency
-            }) returns (
-                uint256 localSurplus
-            ) {
-                // The preview is safe to compete with V4 only if execution demand fits inside local surplus.
-                return settlementDemand <= localSurplus;
-            } catch {
-                // A terminal that cannot report local surplus cannot prove that the selected cash-out route settles.
-                return false;
-            }
-        } catch {
-            // A terminal that cannot report accounting context cannot produce a trustworthy local-surplus check.
-            return false;
-        }
+        // Read the selected terminal's local surplus directly (fail closed on revert so gas starvation cannot
+        // disable local cash-out routing).
+        uint256 localSurplus = terminal.currentSurplusOf({
+            projectId: projectId, tokens: tokens, decimals: context.decimals, currency: context.currency
+        });
+        return settlementDemand <= localSurplus;
     }
 
     /// @notice Cash-out metadata that tells a project's buyback hook not to sell in a V4 pool, which cannot unlock
@@ -929,8 +905,13 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
         if (target.code.length == 0) return metadata;
 
         (bool success, bytes memory data) = target.staticcall(abi.encodeWithSignature("BUYBACK_HOOK()"));
-        // forge-lint: disable-next-line(unsafe-typecast)
-        if (success && data.length == 32) target = address(uint160(uint256(bytes32(data))));
+        if (success && data.length == 32) {
+            uint256 word = abi.decode(data, (uint256));
+            if (word >> 160 == 0 && word != 0) {
+                // forge-lint: disable-next-line(unsafe-typecast)
+                target = address(uint160(word));
+            }
+        }
 
         // The reserved word, a one-entry table pointing at word 2, and the entry: no minimum, and skip the pool sale.
         return abi.encodePacked(
@@ -943,13 +924,12 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
 
     /// @notice The data hook of a project's current ruleset.
     /// @param projectId The ID of the project.
-    /// @return dataHook The data hook, or the zero address when the ruleset has none or cannot be read.
+    /// @return dataHook The data hook, or the zero address when the project has no controller or ruleset data hook.
     function _dataHookOf(uint256 projectId) internal view returns (address dataHook) {
-        try IJBController(address(DIRECTORY.controllerOf(projectId))).currentRulesetOf(projectId) returns (
-            JBRuleset memory, JBRulesetMetadata memory rulesetMetadata
-        ) {
-            dataHook = rulesetMetadata.dataHook;
-        } catch {}
+        address controller = address(DIRECTORY.controllerOf(projectId));
+        if (controller.code.length == 0) return address(0);
+        (, JBRulesetMetadata memory rulesetMetadata) = IJBController(controller).currentRulesetOf(projectId);
+        dataHook = rulesetMetadata.dataHook;
     }
 
     /// @notice Burns this hook's whole balance (credits and ERC-20) of a project's tokens.
@@ -998,9 +978,8 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
     /// @notice Computes the exact net the terminal would settle for a zero-tax cash-out by `address(this)` —
     /// i.e., `gross - standardFee(min(gross, feeFreeSurplusOf))` for non-feeless beneficiaries, or `gross` if
     /// the router is registered as feeless on the terminal's feeless-addresses registry.
-    /// @dev Each external read is guarded by try/catch so the routing helper degrades gracefully on terminals
-    /// that don't expose the relevant public getters — in those cases we fall back to `grossReclaim`, which
-    /// biases toward JB rather than under-ranking executable cash-outs.
+    /// @dev Uses ERC-165 interface checks before calling directly so terminals without fee/multi-terminal getters fall
+    /// back deterministically while reverting or gas-starved reads fail closed instead of over-quoting by 2.5%.
     /// @param terminal The terminal whose cash-out path is being previewed.
     /// @param projectId The Juicebox project ID being cashed out from.
     /// @param outputToken The token being reclaimed (already normalized to the terminal's accounting form).
@@ -1016,29 +995,22 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
         view
         returns (uint256)
     {
+        // If the terminal does not implement IJBFeeTerminal, no protocol fee applies.
+        if (!IERC165(address(terminal)).supportsInterface(type(IJBFeeTerminal).interfaceId)) return grossReclaim;
+
         // If the router is registered as feeless on this terminal's registry, no fee is charged at all.
-        try IJBFeeTerminal(address(terminal)).FEELESS_ADDRESSES() returns (IJBFeelessAddresses feeless) {
-            if (address(feeless).code.length == 0) return grossReclaim;
-            try feeless.isFeelessFor({addr: address(this), projectId: projectId, caller: address(this)}) returns (
-                bool isFeeless
-            ) {
-                if (isFeeless) return grossReclaim;
-            } catch {
-                return grossReclaim;
-            }
-        } catch {
+        IJBFeelessAddresses feeless = IJBFeeTerminal(address(terminal)).FEELESS_ADDRESSES();
+        if (address(feeless).code.length == 0) return grossReclaim;
+        if (feeless.isFeelessFor({addr: address(this), projectId: projectId, caller: address(this)})) {
             return grossReclaim;
         }
 
         // Non-feeless zero-tax: terminal charges the standard fee only up to `feeFreeSurplusOf` for this pair.
-        try IJBMultiTerminal(address(terminal)).feeFreeSurplusOf({projectId: projectId, token: outputToken}) returns (
-            uint256 feeFreeSurplus
-        ) {
-            uint256 feeable = grossReclaim < feeFreeSurplus ? grossReclaim : feeFreeSurplus;
-            return grossReclaim - JBFees.standardFeeAmountFrom(feeable);
-        } catch {
-            return grossReclaim;
-        }
+        if (!IERC165(address(terminal)).supportsInterface(type(IJBMultiTerminal).interfaceId)) return grossReclaim;
+        uint256 feeFreeSurplus =
+            IJBMultiTerminal(address(terminal)).feeFreeSurplusOf({projectId: projectId, token: outputToken});
+        uint256 feeable = grossReclaim < feeFreeSurplus ? grossReclaim : feeFreeSurplus;
+        return grossReclaim - JBFees.standardFeeAmountFrom(feeable);
     }
 
     /// @notice Looks up the Juicebox terminal that handles a specific token for a project. Returns address(0) if the
@@ -1049,11 +1021,7 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
     function _getPrimaryTerminal(uint256 projectId, address token) internal view returns (IJBTerminal) {
         // Normalize native ETH to JB_NATIVE_TOKEN for terminal lookup
         address normalized = _normalizeToken(token);
-        try DIRECTORY.primaryTerminalOf({projectId: projectId, token: normalized}) returns (IJBTerminal t) {
-            return t;
-        } catch {
-            return IJBTerminal(address(0));
-        }
+        return DIRECTORY.primaryTerminalOf({projectId: projectId, token: normalized});
     }
 
     /// @notice The payer's project tokens from the terminal's mint path for `amount`, or 0 when no mint path is usable.
@@ -1096,7 +1064,9 @@ contract JBUniswapV4Hook is BaseHook, IGeomeanOracle {
                         projectId: projectId, paymentToken: token, paymentAmount: amount
                     });
             }
-        } catch {
+        } catch (bytes memory reason) {
+            // Propagate empty reverts (out-of-gas) so callers cannot gas-starve mint previews onto V4.
+            if (reason.length == 0) revert();
             // Without a preview there is no trustworthy mint rate, so the buy stays a plain pool swap.
             return 0;
         }
